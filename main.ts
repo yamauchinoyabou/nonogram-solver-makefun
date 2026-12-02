@@ -1,343 +1,62 @@
-// Nonogram solver: exact line DP propagation, probing and deterministic DFS; large puzzles
-// go through belief propagation over exact line marginals with decimation.
-// Deterministic: no clock, no randomness; every cut-off is a work counter (weighted line DP cells).
-import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
-
-// Work budget, in line-DP cell-state updates. Fixed per puzzle and in total; a puzzle that
-// hits its cap is written as a partial grid so the others still get their share.
-const PER = 5e8, TOTAL = 1.5e9, RESERVE = 2e7; // ~90M units/s locally; the hardest practice puzzle uses 1.15e8
-const TH = 0.9999, DAMP = 0.5, SWEEPS = 30, TOL = 0.01, RESID = 400, FLIPS = 8, EPS = 1e-9;
-const M = 128;
-const F = new Uint8Array(M * M), B = new Uint8Array(M * M);
-const PE = new Int32Array(M + 1), D = new Int32Array(M + 1), CW = new Uint8Array(M);
-const BT = new Float64Array((M + 1) * (M + 1)), G0 = new Float64Array(M + 1), G1 = new Float64Array(M + 1);
-let work = 0, limit = 0, branches = 0, bpBranches = 0, decimated = 0;
-
-// Cell values: 0 unknown, 1 filled, 2 empty. Refines line[0..n) in place to the
-// intersection of every placement of clue c consistent with it; false if none exists.
-function lineSolve(c: number[], line: Int8Array, n: number): boolean {
-  const k = c.length, K = k + 1;
-  work += n * K;
-  F.fill(0, 0, (n + 1) * K);
-  B.fill(0, 0, (n + 1) * K);
-  PE[0] = 0;
-  for (let i = 0; i < n; i++) PE[i + 1] = PE[i] + (line[i] === 2 ? 1 : 0);
-  // state (i,j): cells [0,i) hold the first j blocks and cell i is free to start
-  F[0] = 1;
-  for (let i = 0; i < n; i++)
-    for (let j = 0; j <= k; j++) {
-      if (!F[i * K + j]) continue;
-      if (line[i] !== 1) F[(i + 1) * K + j] = 1;
-      if (j < k) {
-        const e = i + c[j];
-        if (e <= n && PE[e] === PE[i]) {
-          if (e === n) F[n * K + j + 1] = 1;
-          else if (line[e] !== 1) F[(e + 1) * K + j + 1] = 1;
-        }
-      }
-    }
-  if (!F[n * K + k]) return false;
-  B[n * K + k] = 1;
-  D.fill(0, 0, n + 1);
-  CW.fill(0, 0, n);
-  for (let i = n - 1; i >= 0; i--)
-    for (let j = 0; j <= k; j++) {
-      let v = 0;
-      const f = F[i * K + j];
-      if (line[i] !== 1 && B[(i + 1) * K + j]) {
-        v = 1;
-        if (f) CW[i] = 1;
-      }
-      if (j < k) {
-        const e = i + c[j];
-        if (e <= n && PE[e] === PE[i] && (e === n ? B[n * K + j + 1] : line[e] !== 1 && B[(e + 1) * K + j + 1])) {
-          v = 1;
-          if (f) {
-            D[i]++;
-            D[e]--;
-            if (e < n) CW[e] = 1;
-          }
-        }
-      }
-      B[i * K + j] = v;
-    }
-  let s = 0;
-  for (let i = 0; i < n; i++) {
-    s += D[i];
-    const cf = s > 0, cw = CW[i] === 1;
-    if (!cf && !cw) return false;
-    line[i] = cf && cw ? 0 : cf ? 1 : 2;
-  }
-  return true;
-}
-
-// Line pattern automaton for clue c: pat[s] = 1 (filled) or 2 (mandatory gap), end state S;
-// bnd[s] marks states that may also loop on an empty cell (block starts and the end).
-function automaton(c: number[]): [Uint8Array, Uint8Array, number] {
-  const p: number[] = [], b: number[] = [];
-  c.forEach((x, j) => {
-    for (let t = 0; t < x; t++) { b.push(t ? 0 : 1); p.push(1); }
-    if (j < c.length - 1) { p.push(2); b.push(0); }
-  });
-  p.push(0); b.push(1);
-  return [Uint8Array.from(p), Uint8Array.from(b), p.length - 1];
-}
-
-// Exact marginals: mu[i] = P(cell i filled) over all placements consistent with the known cells,
-// each weighted by the product of independent priors q. Backward pass is normalised per position;
-// the forward pass carries the normalised state posterior, so nothing under- or overflows.
-function marginals(pat: Uint8Array, bnd: Uint8Array, S: number, line: Int8Array, q: Float64Array, mu: Float64Array, n: number): boolean {
-  const T = S + 1;
-  work += 2 * n * T;
-  BT.fill(0, n * T, n * T + T);
-  BT[n * T + S] = 1;
-  for (let i = n - 1; i >= 0; i--) {
-    const v = line[i], wf = v === 1 ? 1 : v === 2 ? 0 : q[i], we = v === 2 ? 1 : v === 1 ? 0 : 1 - q[i];
-    const o = i * T, o1 = o + T;
-    let mx = 0;
-    for (let s = 0; s <= S; s++) {
-      const p = pat[s];
-      let x = p === 1 ? wf * BT[o1 + s + 1] : p === 2 ? we * BT[o1 + s + 1] : 0;
-      if (bnd[s]) x += we * BT[o1 + s];
-      BT[o + s] = x;
-      if (x > mx) mx = x;
-    }
-    if (mx === 0) return false;
-    for (let s = 0; s <= S; s++) BT[o + s] /= mx;
-  }
-  if (BT[0] === 0) return false;
-  let g = G0, h = G1;
-  g.fill(0, 0, T);
-  g[0] = 1;
-  for (let i = 0; i < n; i++) {
-    const v = line[i], wf = v === 1 ? 1 : v === 2 ? 0 : q[i], we = v === 2 ? 1 : v === 1 ? 0 : 1 - q[i];
-    const o = i * T, o1 = o + T;
-    h.fill(0, 0, T);
-    let tf = 0, te = 0;
-    for (let s = 0; s <= S; s++) {
-      if (!g[s] || !BT[o + s]) continue;
-      const a = g[s] / BT[o + s], p = pat[s];
-      if (p === 1) { const t = a * wf * BT[o1 + s + 1]; tf += t; h[s + 1] += t; }
-      else if (p === 2) { const t = a * we * BT[o1 + s + 1]; te += t; h[s + 1] += t; }
-      if (bnd[s]) { const t = a * we * BT[o1 + s]; te += t; h[s] += t; }
-    }
-    const z = tf + te;
-    if (!z) return false;
-    mu[i] = tf / z;
-    for (let s = 0; s <= S; s++) h[s] /= z;
-    const t = g; g = h; h = t;
-  }
-  return true;
-}
-
-class OutOfWork extends Error {}
-
-function solve(W: number, H: number, R: number[][], C: number[][]): Int8Array {
-  const N = W * H, L = H + W;
-  const buf = new Int8Array(M);
-  const inq = new Uint8Array(L);
-  const stack: number[] = [];
-  // line l < H is row l, otherwise column l - H
-  const cell = (l: number, i: number) => (l < H ? l * W + i : i * W + (l - H));
-
-  function prop(g: Int8Array, seeds: number[]): boolean {
-    for (const l of seeds) if (!inq[l]) { inq[l] = 1; stack.push(l); }
-    while (stack.length) {
-      if (work > limit) { while (stack.length) inq[stack.pop()!] = 0; throw new OutOfWork(); }
-      const l = stack.pop()!;
-      inq[l] = 0;
-      const row = l < H, n = row ? W : H, c = row ? R[l] : C[l - H];
-      for (let i = 0; i < n; i++) buf[i] = g[cell(l, i)];
-      if (!lineSolve(c, buf, n)) { while (stack.length) inq[stack.pop()!] = 0; return false; }
-      for (let i = 0; i < n; i++) {
-        const p = cell(l, i);
-        if (g[p] !== buf[i]) {
-          g[p] = buf[i];
-          const x = row ? H + i : i;
-          if (!inq[x]) { inq[x] = 1; stack.push(x); }
-        }
-      }
-    }
-    return true;
-  }
-  const linesOf = (p: number) => [(p / W) | 0, H + (p % W)];
-
-  // Probing: assume each unknown cell both ways; a contradiction fixes the opposite,
-  // and cells on which both outcomes agree are fixed too. Repeats until nothing changes.
-  function probe(g: Int8Array): boolean {
-    for (let changed = true; changed; ) {
-      changed = false;
-      for (let p = 0; p < N; p++) {
-        if (g[p]) continue;
-        const a = g.slice(), b = g.slice();
-        a[p] = 1;
-        b[p] = 2;
-        const okA = prop(a, linesOf(p)), okB = prop(b, linesOf(p));
-        if (!okA && !okB) return false;
-        if (!okA || !okB) {
-          g.set(okA ? a : b);
-          changed = true;
-          continue;
-        }
-        const seeds: number[] = [];
-        for (let q = 0; q < N; q++)
-          if (!g[q] && a[q] && a[q] === b[q]) { g[q] = a[q]; seeds.push(...linesOf(q)); }
-        if (seeds.length) {
-          changed = true;
-          if (!prop(g, seeds)) return false;
-        }
-      }
-    }
-    return true;
-  }
-
-  // DFS: branch on the unknown cell with the fewest unknowns in its row plus column,
-  // trying filled first, then empty.
-  function dfs(g: Int8Array, pref: Float64Array | null): Int8Array | null {
-    if (!probe(g)) return null;
-    const ru = new Int32Array(H), cu = new Int32Array(W);
-    for (let p = 0; p < N; p++) if (!g[p]) { ru[(p / W) | 0]++; cu[p % W]++; }
-    let best = -1, bs = 1e9;
-    for (let p = 0; p < N; p++)
-      if (!g[p]) {
-        const s = ru[(p / W) | 0] + cu[p % W];
-        if (s < bs) { bs = s; best = p; }
-      }
-    if (best < 0) return g;
-    branches++;
-    for (const v of pref && pref[best] < 0.5 ? [2, 1] : [1, 2]) {
-      const a = g.slice();
-      a[best] = v;
-      if (prop(a, linesOf(best))) {
-        const r = dfs(a, pref);
-        if (r) return r;
-      }
-    }
-    return null;
-  }
-
-  // ---- Belief propagation over exact line marginals (two messages per cell) ----
-  const AU = Array.from({ length: L }, (_, l) => automaton(l < H ? R[l] : C[l - H]));
-  const q = new Float64Array(M), mu = new Float64Array(M), P = new Float64Array(N);
-  const clamp = (x: number) => (x < EPS ? EPS : x > 1 - EPS ? 1 - EPS : x);
-
-  // rm: row factor -> cell, cm: column factor -> cell (probability of filled). A row's prior for
-  // each cell is the column message, and the row's own message is divided back out of its marginal.
-  function bp(g: Int8Array, rm: Float64Array, cm: Float64Array): boolean {
-    for (let sw = 0; sw < SWEEPS; sw++) {
-      let dmax = 0;
-      for (let l = 0; l < L; l++) {
-        if (work > limit) throw new OutOfWork();
-        const row = l < H, n = row ? W : H, inn = row ? cm : rm, out = row ? rm : cm;
-        let u = 0;
-        for (let i = 0; i < n; i++) {
-          const p = cell(l, i);
-          buf[i] = g[p];
-          q[i] = inn[p];
-          if (!g[p]) u++;
-        }
-        if (!u) continue;
-        const [pat, bnd, S] = AU[l];
-        if (!marginals(pat, bnd, S, buf, q, mu, n)) return false;
-        for (let i = 0; i < n; i++) {
-          if (buf[i]) continue;
-          const p = cell(l, i), m = clamp(mu[i]), qi = q[i];
-          const a = m * (1 - qi), nw = a / (a + (1 - m) * qi);
-          const old = out[p], v = clamp(DAMP * old + (1 - DAMP) * nw), d = Math.abs(v - old);
-          out[p] = v;
-          if (d > dmax) dmax = d;
-        }
-      }
-      if (dmax < TOL) break;
-    }
-    for (let p = 0; p < N; p++) {
-      const a = rm[p] * cm[p];
-      P[p] = a / (a + (1 - rm[p]) * (1 - cm[p]));
-    }
-    return true;
-  }
-
-  // Decimation: fix every cell whose posterior clears TH, then propagate exactly. A contradictory
-  // batch is retried with each of its least confident cells flipped; failing that, or when nothing
-  // clears TH, branch on the most constrained cell in BP order. Small residuals go to probing.
-  function search(g: Int8Array, rm: Float64Array, cm: Float64Array): Int8Array | null {
-    for (;;) {
-      let u = 0;
-      for (let p = 0; p < N; p++) if (!g[p]) u++;
-      if (!u) return g;
-      if (u <= RESID) return dfs(g, P.slice());
-      if (!bp(g, rm, cm)) return null;
-      const batch: number[] = [];
-      for (let p = 0; p < N; p++) if (!g[p] && (P[p] >= TH || P[p] <= 1 - TH)) batch.push(p);
-      let next: Int8Array | null = null;
-      if (batch.length) {
-        const conf = (p: number) => Math.max(P[p], 1 - P[p]);
-        const weak = batch.slice().sort((x, y) => conf(x) - conf(y) || x - y).slice(0, FLIPS);
-        for (let f = -1; f < weak.length && !next; f++) {
-          const a = g.slice(), seeds: number[] = [];
-          for (const p of batch) { a[p] = P[p] >= 0.5 ? 1 : 2; seeds.push(...linesOf(p)); }
-          if (f >= 0) a[weak[f]] = 3 - a[weak[f]];
-          if (prop(a, seeds)) next = a;
-        }
-      }
-      if (next) { decimated += batch.length; g = next; continue; }
-      const ru = new Int32Array(H), cu = new Int32Array(W);
-      for (let p = 0; p < N; p++) if (!g[p]) { ru[(p / W) | 0]++; cu[p % W]++; }
-      let best = -1, bs = 1e9;
-      for (let p = 0; p < N; p++)
-        if (!g[p]) {
-          const s = ru[(p / W) | 0] + cu[p % W];
-          if (s < bs) { bs = s; best = p; }
-        }
-      bpBranches++;
-      for (const v of P[best] >= 0.5 ? [1, 2] : [2, 1]) {
-        const a = g.slice();
-        a[best] = v;
-        if (prop(a, linesOf(best))) {
-          const r = search(a, rm.slice(), cm.slice());
-          if (r) return r;
-        }
-      }
-      return null;
-    }
-  }
-
-  const g = new Int8Array(N);
-  try {
-    const all = Array.from({ length: L }, (_, i) => i);
-    if (!prop(g, all)) return g;
-    let u = 0;
-    for (let p = 0; p < N; p++) if (!g[p]) u++;
-    const r = u <= RESID ? dfs(g.slice(), null) : search(g.slice(), new Float64Array(N).fill(0.5), new Float64Array(N).fill(0.5));
-    return r ?? g;
-  } catch (e) {
-    if (e instanceof OutOfWork) return g; // best known partial grid
-    throw e;
-  }
-}
-
-const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
-const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-const ids = readdirSync(I).sort();
-ids.forEach((id, k) => {
-  const start = work;
-  const left = Math.max(0, TOTAL - start), rest = ids.length - 1 - k; // even share is the floor
-  limit = start + Math.min(PER, Math.max(left / (rest + 1), left - RESERVE * rest));
-  branches = bpBranches = decimated = 0;
-  const lines = readFileSync(join(I, id, 'puzzle.txt'), 'utf8').split('\n').map((s) => s.trim());
-  const [W, H] = lines[0].split(/\s+/).map(Number);
-  const clue = (s: string) => (s ?? '').split(/\s+/).map(Number).filter((x) => x > 0);
-  const R = lines.slice(1, 1 + H).map(clue), C = lines.slice(1 + H, 1 + H + W).map(clue);
-  let g: Int8Array;
-  try { g = solve(W, H, R, C); } catch { g = new Int8Array(W * H); }
-  const rows: string[] = [];
-  for (let y = 0; y < H; y++) {
-    let s = '';
-    for (let x = 0; x < W; x++) s += g[y * W + x] === 1 ? '#' : '.';
-    rows.push(s);
-  }
-  mkdirSync(join(O, id), { recursive: true });
-  writeFileSync(join(O, id, 'solution.txt'), rows.join('\n') + '\n');
-  if (process.env.NG_DEBUG) console.error(`${id} work=${work - start} bpBranches=${bpBranches} dfsBranches=${branches} decimated=${decimated}`);
-});
+import{mkdirSync as MK,readdirSync as RD,readFileSync as RF,writeFileSync as WF}from'fs'
+let Z=1<<15,F=new Uint8Array(Z),B=new Uint8Array(Z),E=new Int32Array(Z),D=new Int32Array(Z),V=new Uint8Array(Z),T=new Float64Array(Z),G0=new Float64Array(Z),G1=new Float64Array(Z),q=new Float64Array(Z),U=new Float64Array(Z),w=0,lim=0,
+ls=(c,l,n,k=c.length,K=k+1,i,j,e,s=0,v,f)=>{w+=n*K;F.fill(0,0,(n+1)*K);B.fill(0,0,(n+1)*K);E[0]=0
+for(i=0;i<n;i++)E[i+1]=E[i]+(l[i]==2)
+F[0]=1
+for(i=0;i<n;i++)for(j=0;j<=k;j++)F[i*K+j]&&(l[i]!=1&&(F[i*K+K+j]=1),j<k&&(e=i+c[j])<=n&&E[e]==E[i]&&(e==n||l[e]!=1)&&(F[(e+(e<n))*K+j+1]=1))
+if(!F[n*K+k])return 0
+B[n*K+k]=1;D.fill(0,0,n+1);V.fill(0,0,n)
+for(i=n;i--;)for(j=0;j<=k;j++){v=0;f=F[i*K+j];l[i]!=1&&B[i*K+K+j]&&(v=1,f&&(V[i]=1));j<k&&(e=i+c[j])<=n&&E[e]==E[i]&&(e==n||l[e]!=1)&&B[(e+(e<n))*K+j+1]&&(v=1,f&&(D[i]++,D[e]--,e<n&&(V[e]=1)));B[i*K+j]=v}
+for(i=0;i<n;i++){f=(s+=D[i])>0;v=V[i];if(!f&&!v)return 0;l[i]=f?v?0:1:2}return 1},
+mg=(p,b,n,R=p.length,S=R-1,i,s,o,a,x,m,f,g=G0,h=G1,z,y,t)=>{w+=2*n*R;T.fill(0,n*R,n*R+R);T[n*R+S]=1
+for(i=n;i--;){f=q[i];o=i*R;m=0
+for(s=0;s<R;s++){x=p[s]?(p[s]<2?f:1-f)*T[o+R+s+1]:0;if(b[s])x+=(1-f)*T[o+R+s];T[o+s]=x;x>m&&(m=x)}
+if(!m)return 0
+for(s=0;s<R;s++)T[o+s]/=m}
+if(!T[0])return 0
+g.fill(0,0,R);g[0]=1
+for(i=0;i<n;i++){f=q[i];o=i*R;h.fill(0,0,R);y=z=0
+for(s=0;s<R;s++)if(g[s]&&T[o+s]){a=g[s]/T[o+s];if(p[s]){t=a*(p[s]<2?f:1-f)*T[o+R+s+1];p[s]<2?y+=t:z+=t;h[s+1]+=t}if(b[s]){t=a*(1-f)*T[o+R+s];z+=t;h[s]+=t}}
+if(!(z+=y))return 0
+U[i]=y/z;for(s=0;s<R;s++)h[s]/=z;t=g;g=h;h=t}return 1},
+cl=x=>x<1e-9?1e-9:x>1-1e-9?1-1e-9:x,
+{MAKEFUN_INPUT_DIR:I='/input',MAKEFUN_OUTPUT_DIR:O='/output'}=process.env,ids=RD(I).sort()
+ids.map((id,k)=>{let s=w,lf=Math.max(0,1.5e9-s),r=ids.length-1-k,ln=RF(`${I}/${id}/puzzle.txt`,'utf8').split('\n').map(s=>s.trim()),[W,H]=ln[0].split(/\s+/).map(Number),N=W*H,L=H+W,C=ln.slice(1,1+L).map(s=>(s||'').split(/\s+/).map(Number).filter(x=>x>0)),
+AU=C.map(c=>((p=[],b=[])=>(c.map((x,j,t)=>{for(j&&p.push(2)&&b.push(0),t=0;t<x;)b.push(!t++),p.push(1)}),p.push(0),b.push(1),[Uint8Array.from(p),Uint8Array.from(b)]))()),
+g=new Int8Array(N),P=new Float64Array(N).fill(1),bf=new Int8Array(Z),iq=new Uint8Array(L),st=[],
+ce=(l,i)=>l<H?l*W+i:i*W+l-H,
+lo=p=>[p/W|0,H+p%W],
+ps=x=>iq[x]||(iq[x]=1,st.push(x)),
+pr=(g,d,l,r,n,i,p)=>{for(l of d)ps(l)
+for(;st.length;){if(w>lim)throw 0
+iq[l=st.pop()]=0;n=(r=l<H)?W:H
+for(i=0;i<n;i++)bf[i]=g[ce(l,i)]
+if(!ls(C[l],bf,n)){for(;st.length;)iq[st.pop()]=0;return 0}
+for(i=0;i<n;i++)g[p=ce(l,i)]!=bf[i]&&(g[p]=bf[i],ps(r?H+i:i))}return 1},
+pb=(g,h=1,p,a,b,x,y,d,q)=>{for(;h;)for(h=p=0;p<N;p++)if(!g[p]){a=g.slice();b=g.slice();a[p]=1;b[p]=2;x=pr(a,lo(p));y=pr(b,lo(p))
+if(!x&&!y)return 0
+if(!x||!y){g.set(x?a:b);h=1;continue}
+for(d=[],q=0;q<N;q++)!g[q]&&a[q]&&a[q]==b[q]&&(g[q]=a[q],d.push(...lo(q)))
+if(d.length&&(h=1,!pr(g,d)))return 0}return 1},
+bc=(g,u=new Int32Array(H),v=new Int32Array(W),p,b=-1,m=1e9,s)=>{for(p=0;p<N;p++)g[p]||(u[p/W|0]++,v[p%W]++)
+for(p=0;p<N;p++)!g[p]&&(s=u[p/W|0]+v[p%W])<m&&(m=s,b=p);return b},
+br=(g,b,f,v,a,r)=>{for(v of P[b]<.5?[2,1]:[1,2]){a=g.slice();a[b]=v;if(pr(a,lo(b))&&(r=f(a)))return r}return 0},
+df=(g,b)=>pb(g)&&((b=bc(g))<0?g:br(g,b,df)),
+bp=(g,R,K,s,d,l,r,n,i,p,u,A,Q,m,v,o,a)=>{for(s=0;s<30;s++){for(d=l=0;l<L;l++){if(w>lim)throw 0
+n=(r=l<H)?W:H;A=r?K:R;Q=r?R:K
+for(u=i=0;i<n;i++)p=ce(l,i),q[i]=g[p]?2-g[p]:(u++,A[p])
+if(u){if(!mg(...AU[l],n))return 0
+for(i=0;i<n;i++)if(!g[p=ce(l,i)]){m=cl(U[i]);v=q[i];a=m*(1-v);a/=a+(1-m)*v;o=Q[p];Q[p]=v=cl(.5*o+.5*a);(v=Math.abs(v-o))>d&&(d=v)}}}
+if(d<.01)break}
+for(p=0;p<N;p++)a=R[p]*K[p],P[p]=a/(a+(1-R[p])*(1-K[p]));return 1},
+se=(g,R,K,u,b,c,k,f,a,x,p)=>{for(;;){u=g.filter(x=>!x).length
+if(!u)return g
+if(u<=400)return df(g)
+if(!bp(g,R,K))return 0
+for(x=0,b=[],p=0;p<N;p++)!g[p]&&(P[p]>=.9999||P[p]<=1-.9999)&&b.push(p)
+if(b.length)for(c=p=>Math.max(P[p],1-P[p]),k=[...b].sort((x,y)=>c(x)-c(y)||x-y).slice(0,8),f=-1;f<k.length&&!x;f++){a=g.slice();u=[];for(p of b)a[p]=P[p]<.5?2:1,u.push(...lo(p));f<0||(a[k[f]]=3-a[k[f]]);pr(a,u)&&(x=a)}
+if(!x)return br(g,bc(g),a=>se(a,R.slice(),K.slice()))
+g=x}}
+lim=s+Math.min(5e8,Math.max(lf/(r+1),lf-2e7*r))
+try{pr(g,[...C.keys()])&&(g=se(g.slice(),new Float64Array(N).fill(.5),new Float64Array(N).fill(.5))||g)}catch{}
+MK(`${O}/${id}`,{recursive:!0});WF(`${O}/${id}/solution.txt`,[...g].map((v,p)=>(v==1?'#':'.')+(p%W<W-1?'':'\n')).join(''))})
